@@ -1,0 +1,345 @@
+import discord
+from discord.ext import commands, tasks
+from datetime import datetime
+from zoneinfo import ZoneInfo
+import json
+import os
+import random
+import shlex
+
+# CONFIGURACIÓN
+
+TOKEN = os.getenv("DISCORD_TOKEN")
+PREFIX = "!"
+TIMEZONE = ZoneInfo("America/Bogota")
+DATABASE = "reminders.json"
+PREMIUM_ROLE = "Premium"
+
+intents = discord.Intents.default()
+intents.message_content = True
+
+bot = commands.Bot(
+    command_prefix=PREFIX,
+    intents=intents
+)
+
+# CONSEJOS ECOLÓGICOS PREMIUM
+
+climate_tips = [
+    ("💡 Ahorra energía",
+     "Apaga las luces y desconecta los aparatos que no utilices."),
+    ("🚲 Transporte sostenible",
+     "Camina, utiliza bicicleta o transporte público cuando sea posible."),
+    ("♻️ Reciclaje",
+     "Separa los residuos y reutiliza los materiales que puedas."),
+    ("💧 Ahorra agua",
+     "Evita desperdiciar agua en tus actividades cotidianas."),
+    ("🌳 Protege los árboles",
+     "Cuida las zonas verdes y participa en actividades de reforestación."),
+    ("🛍️ Menos plástico",
+     "Utiliza bolsas reutilizables y evita productos desechables."),
+    ("🍃 Consumo responsable",
+     "Compra solamente lo necesario y evita desperdiciar alimentos."),
+    ("🌎 Comparte información",
+     "Promueve hábitos sostenibles y comparte información ambiental.")
+]
+
+# ALMACENAMIENTO
+
+def load_reminders():
+    if not os.path.exists(DATABASE):
+        return []
+
+    try:
+        with open(DATABASE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+            return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, OSError):
+        print("Error leyendo los recordatorios.")
+        return []
+
+
+def save_reminders():
+    temporary_file = DATABASE + ".tmp"
+
+    with open(temporary_file, "w", encoding="utf-8") as file:
+        json.dump(
+            reminders,
+            file,
+            indent=4,
+            ensure_ascii=False
+        )
+
+    os.replace(temporary_file, DATABASE)
+
+
+reminders = load_reminders()
+
+# COMPROBAR PREMIUM
+
+def has_premium(ctx):
+    if ctx.guild is None:
+        return False
+
+    return any(
+        role.name == PREMIUM_ROLE
+        for role in ctx.author.roles
+    )
+
+# INICIO
+
+@bot.event
+async def on_ready():
+    print(f"Bot conectado: {bot.user}")
+    print("Discord Reminder Bot Premium activo.")
+
+    if not reminder_checker.is_running():
+        reminder_checker.start()
+
+# CREAR RECORDATORIO
+
+@bot.command(name="recordar")
+async def recordar(ctx, *, datos: str):
+    try:
+        partes = shlex.split(datos)
+
+        if len(partes) != 3:
+            raise ValueError
+
+        nombre, fecha, hora = partes
+
+        fecha_hora = datetime.strptime(
+            f"{fecha} {hora}",
+            "%Y-%m-%d %H:%M"
+        ).replace(tzinfo=TIMEZONE)
+
+        if fecha_hora <= datetime.now(TIMEZONE):
+            await ctx.send("❌ La fecha debe ser futura.")
+            return
+
+        nuevo_id = max(
+            [r["id"] for r in reminders],
+            default=0
+        ) + 1
+
+        recordatorio = {
+            "id": nuevo_id,
+            "user_id": ctx.author.id,
+            "channel_id": ctx.channel.id,
+            "name": nombre,
+            "datetime": fecha_hora.isoformat()
+        }
+
+        reminders.append(recordatorio)
+        save_reminders()
+
+        await ctx.send(
+            f"✅ **Recordatorio registrado**\n"
+            f"📝 {nombre}\n"
+            f"📅 {fecha_hora.strftime('%d/%m/%Y')}\n"
+            f"⏰ {hora}\n"
+            f"🆔 ID: {nuevo_id}"
+        )
+
+    except ValueError:
+        await ctx.send(
+            '❌ Formato incorrecto.\n'
+            '`!recordar "Estudiar" 2026-12-01 08:00`'
+        )
+
+# LISTAR RECORDATORIOS
+
+@bot.command(name="lista")
+async def lista(ctx):
+    user_reminders = [
+        r for r in reminders
+        if r["user_id"] == ctx.author.id
+    ]
+
+    if not user_reminders:
+        await ctx.send("📭 No tienes recordatorios pendientes.")
+        return
+
+    user_reminders.sort(key=lambda r: r["datetime"])
+
+    embed = discord.Embed(
+        title="📅 Tus recordatorios",
+        color=discord.Color.blurple()
+    )
+
+    for r in user_reminders:
+        fecha = datetime.fromisoformat(r["datetime"])
+
+        embed.add_field(
+            name=f"ID: {r['id']} — {r['name']}",
+            value=fecha.strftime("%d/%m/%Y a las %H:%M"),
+            inline=False
+        )
+
+    await ctx.send(embed=embed)
+
+# ELIMINAR RECORDATORIO
+
+@bot.command(name="eliminar")
+async def eliminar(ctx, recordatorio_id: int):
+    global reminders
+
+    encontrado = next(
+        (
+            r for r in reminders
+            if r["id"] == recordatorio_id
+            and r["user_id"] == ctx.author.id
+        ),
+        None
+    )
+
+    if encontrado is None:
+        await ctx.send("❌ Recordatorio no encontrado.")
+        return
+
+    reminders.remove(encontrado)
+    save_reminders()
+
+    await ctx.send(
+        f"🗑️ Recordatorio {recordatorio_id} eliminado."
+    )
+
+# RECORDATORIOS AUTOMÁTICOS
+
+@tasks.loop(seconds=15)
+async def reminder_checker():
+    ahora = datetime.now(TIMEZONE)
+
+    for r in reminders.copy():
+        fecha = datetime.fromisoformat(r["datetime"])
+
+        if ahora < fecha:
+            continue
+
+        try:
+            channel = bot.get_channel(r["channel_id"])
+
+            if channel is None:
+                channel = await bot.fetch_channel(r["channel_id"])
+
+            await channel.send(
+                f"🔔 **¡RECORDATORIO!**\n"
+                f"<@{r['user_id']}>, no olvides:\n"
+                f"📌 **{r['name']}**",
+                allowed_mentions=discord.AllowedMentions(
+                    users=True
+                )
+            )
+
+            reminders.remove(r)
+            save_reminders()
+
+        except discord.HTTPException as error:
+            print(f"Error enviando recordatorio: {error}")
+
+# PREMIUM: CONSEJOS ECOLÓGICOS
+
+@bot.command(name="consejo")
+async def consejo(ctx):
+    if not has_premium(ctx):
+        await ctx.send(
+            "🔒 **Función Premium**\n"
+            "Necesitas el rol Premium para utilizar este comando."
+        )
+        return
+
+    titulo, descripcion = random.choice(climate_tips)
+
+    embed = discord.Embed(
+        title="🌍 CONSEJO ECOLÓGICO PREMIUM",
+        description=f"**{titulo}**\n\n{descripcion}",
+        color=discord.Color.green()
+    )
+
+    embed.set_footer(
+        text="Cada pequeño cambio puede ayudar al planeta."
+    )
+
+    await ctx.send(embed=embed)
+
+# INFORMACIÓN PREMIUM
+
+@bot.command(name="premium")
+async def premium(ctx):
+    embed = discord.Embed(
+        title="👑 DISCORD REMINDER BOT PREMIUM",
+        description="Funciones exclusivas para cuidar el planeta.",
+        color=discord.Color.gold()
+    )
+
+    embed.add_field(
+        name="🌍 Consejos ecológicos",
+        value="Utiliza `!consejo` para recibir recomendaciones ambientales.",
+        inline=False
+    )
+
+    embed.add_field(
+        name="🔐 Acceso",
+        value="Necesitas el rol **Premium**.",
+        inline=False
+    )
+
+    await ctx.send(embed=embed)
+
+# AYUDA
+
+@bot.command(name="help")
+async def ayuda(ctx):
+    embed = discord.Embed(
+        title="🤖 DISCORD REMINDER BOT",
+        description="Organización y conciencia ambiental.",
+        color=discord.Color.blurple()
+    )
+
+    embed.add_field(
+        name="📅 RECORDATORIOS",
+        value=(
+            "`!recordar` - Crear una tarea.\n"
+            "`!lista` - Ver tareas.\n"
+            "`!eliminar ID` - Eliminar una tarea."
+        ),
+        inline=False
+    )
+
+    embed.add_field(
+        name="🌍 PREMIUM",
+        value=(
+            "`!premium` - Ver información Premium.\n"
+            "`!consejo` - Recibir un consejo ecológico."
+        ),
+        inline=False
+    )
+
+    await ctx.send(embed=embed)
+
+# ERRORES
+
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+
+    if isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send("❌ Faltan argumentos. Usa `!help`.")
+        return
+
+    if isinstance(error, commands.BadArgument):
+        await ctx.send("❌ El ID debe ser un número.")
+        return
+
+    print(f"Error: {error}")
+
+# INICIAR BOT
+
+if not TOKEN:
+    raise RuntimeError(
+        "Configura la variable de entorno DISCORD_TOKEN."
+    )
+
+bot.run(TOKEN)
+
